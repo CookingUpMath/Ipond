@@ -1472,7 +1472,7 @@ async def mime(interaction: discord.Interaction, member: discord.Member):
     embed.description = (
         f"# {EMOJI_MIME_TITLE}\n"
         "-# Duration: 30 minutes\n"
-        "-# Effect: Text over 5 characters is deleted after ~1s "
+        "-# Effect: Typed text is deleted after ~1s "
         "(emoji, stickers, images, and GIFs allowed)\n\n"
         f"**{member.mention}** has been **mimed**."
     )
@@ -2262,6 +2262,40 @@ def is_emoji_only(text: str) -> bool:
     return True
 
 
+# Crown leaderboard quality barrier
+CROWN_MIN_ALNUM = 8
+_MENTION_RE = re.compile(r"<(@[!&]?|#)\d+>")
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def counts_for_crown(message: discord.Message) -> bool:
+    """
+    Whether this message should increment the daily crown / leaderboard count.
+
+    After stripping mentions, custom emoji, unicode emoji, and URLs, the
+    remaining text must contain at least CROWN_MIN_ALNUM letters or digits.
+    Stickers / attachments alone do not count. Failures are silent.
+    """
+    content = message.content or ""
+
+    # Strip structural noise
+    cleaned = _MENTION_RE.sub("", content)
+    cleaned = CUSTOM_EMOJI_RE.sub("", cleaned)
+    cleaned = _URL_RE.sub("", cleaned)
+
+    # Drop unicode emoji + non-alphanumeric (keep letters/digits only)
+    alnum_chars: list[str] = []
+    for ch in cleaned:
+        if ch.isspace():
+            continue
+        if ch in emoji.EMOJI_DATA:
+            continue
+        if ch.isalnum():
+            alnum_chars.append(ch)
+
+    return len(alnum_chars) >= CROWN_MIN_ALNUM
+
+
 _GIF_LINK_RE = re.compile(
     r"(tenor\.com|giphy\.com|media\.tenor\.com|c\.tenor\.com|"
     r"media\.discordapp\.net|cdn\.discordapp\.com)",
@@ -2271,10 +2305,10 @@ _GIF_LINK_RE = re.compile(
 
 def _mime_should_delete(message: discord.Message) -> bool:
     """
-    Soft mime rules:
+    Mime rules:
     - Always allow stickers, attachments, and GIF/Tenor/Giphy links
-    - Allow emoji-only messages
-    - Only delete when remaining text is longer than 5 characters
+    - Allow emoji-only messages (unicode + custom)
+    - Delete any message that still has real typed text (no short-text loophole)
     """
     if message.stickers:
         return False
@@ -2292,13 +2326,14 @@ def _mime_should_delete(message: discord.Message) -> bool:
     if is_emoji_only(content):
         return False
 
-    # Strip custom emoji markup so only real text counts toward the limit
+    # Any leftover non-emoji text after stripping custom emoji + URLs → delete
     text_only = CUSTOM_EMOJI_RE.sub("", content)
-    # Rough strip of URLs so a lone link doesn't count as a novel
     text_only = re.sub(r"https?://\S+", "", text_only)
     text_only = "".join(ch for ch in text_only if not ch.isspace())
+    # Drop unicode emoji so "hi 😂" still counts as text
+    text_only = "".join(ch for ch in text_only if ch not in emoji.EMOJI_DATA)
 
-    return len(text_only) > 5
+    return bool(text_only)
 
 
 @bot.event
@@ -2312,8 +2347,8 @@ async def on_message(message: discord.Message):
 
     await ensure_db()
 
-    # Ghost mode: messages still work (effects, etc.) but don't count for the crown
-    if not await is_ghosted(guild.id, message.author.id):
+    # Ghost mode + quality barrier: only solid chat counts toward the crown
+    if not await is_ghosted(guild.id, message.author.id) and counts_for_crown(message):
         await increment_message_count(guild.id, message.author.id)
 
     async with pool.acquire() as conn:
